@@ -1,0 +1,31 @@
+---
+Metadata:
+  AWSToolsMetrics:
+    IaC_Generator: "arn:aws:cloudformation:us-east-1:154237552274:generatedTemplate/44480c17-30da-497f-800c-ac622d34212e"
+Resources:
+  S3BucketTicketingsystemwebfrontend:
+    UpdateReplacePolicy: "Retain"
+    Type: "AWS::S3::Bucket"
+    DeletionPolicy: "Retain"
+    Properties:
+      AbacStatus: "Disabled"
+      PublicAccessBlockConfiguration:
+        RestrictPublicBuckets: false
+        IgnorePublicAcls: true
+        BlockPublicPolicy: false
+        BlockPublicAcls: true
+      BucketName: "ticketing-system-web-frontend"
+      OwnershipControls:
+        Rules:
+        - ObjectOwnership: "BucketOwnerEnforced"
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+        - BucketKeyEnabled: true
+          BlockedEncryptionTypes:
+            EncryptionType:
+            - "SSE-C"
+          ServerSideEncryptionByDefault:
+            SSEAlgorithm: "AES256"
+      DefaultStorageClass: "STANDARD"
+      WebsiteConfiguration:
+        IndexDocument: "index.html"
