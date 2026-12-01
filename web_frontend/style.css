@@ -1,0 +1,24 @@
+body {
+    font-family: Arial, sans-serif;
+    background-color: #f0f4f8;
+    text-align: center;
+    padding-top: 80px;
+}
+
+h1 {
+    color: #232f3e;
+}
+
+button {
+    background-color: #ff9900;
+    color: white;
+    border: none;
+    padding: 12px 24px;
+    border-radius: 8px;
+    cursor: pointer;
+}
+
+#message {
+    color: green;
+    font-weight: bold;
+}
