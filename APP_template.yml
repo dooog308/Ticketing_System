@@ -1,0 +1,337 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Learner Lab ticketing core - provisioned Aurora PostgreSQL
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  PublicSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Select TWO subnets in different AZs in the same VPC.
+  PrivateSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Select TWO subnets in different AZs in the same VPC.
+  CloudFrontPrefixListId:
+    Type: String
+    AllowedPattern: 'pl-[a-f0-9]+'
+    Description: Regional ID of com.amazonaws.global.cloudfront.origin-facing
+  ApiImage:
+    Type: String
+  TaskExecutionRoleArn:
+    Type: String
+  ApiTaskRoleArn:
+    Type: String
+  WorkerRoleArn:
+    Type: String
+  WorkerCodeBucket:
+    Type: String
+  WorkerCodeKey:
+    Type: String
+  AuroraEngineVersion:
+    Type: String
+    Default: '16.15'
+    Description: Available provisioned Aurora PostgreSQL version
+  DBInstanceClass:
+    Type: String
+    Default: db.t4g.medium
+    AllowedValues: [db.t4g.medium, db.t3.medium]
+  CognitoIssuer:
+    Type: String
+    Default: https://disabled.invalid
+    Description: Cognito issuer from optional auth stack; default denies authenticated API usage
+  CognitoClientId:
+    Type: String
+    Default: disabled
+    Description: Client ID from optional auth stack
+  ApiTaskCount:
+    Type: Number
+    Default: 1
+    MinValue: 0
+    MaxValue: 4
+  WorkerConcurrency:
+    Type: Number
+    Default: 2
+    MinValue: 2
+    MaxValue: 10
+  EnableOrderProcessing:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Set true only after the initializer has succeeded.
+Conditions:
+  ProcessOrders: !Equals [!Ref EnableOrderProcessing, 'true']
+Resources:
+  DeadLetters:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+  Orders:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${AWS::StackName}-orders'
+      VisibilityTimeout: 180
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DeadLetters.Arn
+        maxReceiveCount: 5
+  DbSubnets:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Private Aurora subnets across two AZs
+      SubnetIds: !Ref PrivateSubnetIds
+  WorkerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Lambda private network access
+      VpcId: !Ref VpcId
+  DbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: PostgreSQL from Lambda only
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref WorkerSecurityGroup
+  SecretsEndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: HTTPS to Secrets Manager from Lambda only
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          SourceSecurityGroupId: !Ref WorkerSecurityGroup
+  SecretsEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      VpcEndpointType: Interface
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.secretsmanager'
+      PrivateDnsEnabled: true
+      # One AZ for lower lab cost; not a highly available endpoint.
+      SubnetIds: [!Select [0, !Ref PrivateSubnetIds]]
+      SecurityGroupIds: [!Ref SecretsEndpointSecurityGroup]
+  Database:
+    Type: AWS::RDS::DBCluster
+    Properties:
+      Engine: aurora-postgresql
+      EngineVersion: !Ref AuroraEngineVersion
+      DatabaseName: ticketing
+      MasterUsername: ticketadmin
+      ManageMasterUserPassword: true
+      EnableHttpEndpoint: false
+      EngineMode: provisioned
+      StorageEncrypted: true
+      BackupRetentionPeriod: 1
+      DBSubnetGroupName: !Ref DbSubnets
+      VpcSecurityGroupIds: [!Ref DbSecurityGroup]
+
+  DbWriter:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      Engine: aurora-postgresql
+      DBClusterIdentifier: !Ref Database
+      DBInstanceClass: !Ref DBInstanceClass
+      MonitoringInterval: 0
+      PubliclyAccessible: false
+  WorkerLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-orders'
+      RetentionInDays: 7
+  Worker:
+    Type: AWS::Lambda::Function
+    DependsOn: [WorkerLogs, DbWriter, SecretsEndpoint]
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-orders'
+      Runtime: python3.12
+      Handler: worker.handler
+      Role: !Ref WorkerRoleArn
+      Timeout: 30
+      VpcConfig:
+        SecurityGroupIds: [!Ref WorkerSecurityGroup]
+        SubnetIds: !Ref PrivateSubnetIds
+      Code:
+        S3Bucket: !Ref WorkerCodeBucket
+        S3Key: !Ref WorkerCodeKey
+      Environment:
+        Variables:
+          DB_HOST: !GetAtt Database.Endpoint.Address
+          DB_SECRET_ARN: !GetAtt Database.MasterUserSecret.SecretArn
+          DB_NAME: ticketing
+  DbInitializerLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-init'
+      RetentionInDays: 7
+  DbInitializer:
+    Type: AWS::Lambda::Function
+    DependsOn: [DbInitializerLogs, DbWriter, SecretsEndpoint]
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-init'
+      Runtime: python3.12
+      Handler: worker.init_handler
+      Role: !Ref WorkerRoleArn
+      Timeout: 60
+      VpcConfig:
+        SecurityGroupIds: [!Ref WorkerSecurityGroup]
+        SubnetIds: !Ref PrivateSubnetIds
+      Code:
+        S3Bucket: !Ref WorkerCodeBucket
+        S3Key: !Ref WorkerCodeKey
+      Environment:
+        Variables:
+          DB_HOST: !GetAtt Database.Endpoint.Address
+          DB_SECRET_ARN: !GetAtt Database.MasterUserSecret.SecretArn
+          DB_NAME: ticketing
+  WorkerSource:
+    Type: AWS::Lambda::EventSourceMapping
+    DependsOn: DbWriter
+    Properties:
+      EventSourceArn: !GetAtt Orders.Arn
+      FunctionName: !Ref Worker
+      BatchSize: 1
+      Enabled: !If [ProcessOrders, true, false]
+      FunctionResponseTypes: [ReportBatchItemFailures]
+      ScalingConfig:
+        MaximumConcurrency: !Ref WorkerConcurrency
+  DeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt DeadLetters.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow CloudFront origin-facing traffic to the internal ALB
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourcePrefixListId: !Ref CloudFrontPrefixListId
+  TaskSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow HTTP from the internal ALB only
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8000
+          ToPort: 8000
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Scheme: internal
+      Type: application
+      SecurityGroups: [!Ref AlbSecurityGroup]
+      Subnets: !Ref PrivateSubnetIds
+  ApiTargets:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref VpcId
+      Protocol: HTTP
+      Port: 8000
+      TargetType: ip
+      HealthCheckPath: /health
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref ApiTargets
+  Cluster:
+    Type: AWS::ECS::Cluster
+  ApiLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/ecs/${AWS::StackName}-api'
+      RetentionInDays: 7
+  ApiTask:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: '256'
+      Memory: '512'
+      ExecutionRoleArn: !Ref TaskExecutionRoleArn
+      TaskRoleArn: !Ref ApiTaskRoleArn
+      ContainerDefinitions:
+        - Name: api
+          Image: !Ref ApiImage
+          Essential: true
+          PortMappings:
+            - ContainerPort: 8000
+          Environment:
+            - Name: ORDER_QUEUE_URL
+              Value: !Ref Orders
+            - Name: ORDER_FUNCTION_ARN
+              Value: !GetAtt Worker.Arn
+            - Name: COGNITO_ISSUER
+              Value: !Ref CognitoIssuer
+            - Name: COGNITO_CLIENT_ID
+              Value: !Ref CognitoClientId
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref ApiLogs
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: api
+  ApiService:
+    Type: AWS::ECS::Service
+    DependsOn: Listener
+    Properties:
+      Cluster: !Ref Cluster
+      LaunchType: FARGATE
+      DesiredCount: !Ref ApiTaskCount
+      TaskDefinition: !Ref ApiTask
+      HealthCheckGracePeriodSeconds: 30
+      DeploymentConfiguration:
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          SecurityGroups: [!Ref TaskSecurityGroup]
+          Subnets: !Ref PublicSubnetIds
+      LoadBalancers:
+        - ContainerName: api
+          ContainerPort: 8000
+          TargetGroupArn: !Ref ApiTargets
+Outputs:
+  LoadBalancerArn:
+    Value: !Ref LoadBalancer
+  LoadBalancerDnsName:
+    Value: !GetAtt LoadBalancer.DNSName
+  OrderQueueArn:
+    Value: !GetAtt Orders.Arn
+  WorkerArn:
+    Value: !GetAtt Worker.Arn
+  DbClusterArn:
+    Value: !GetAtt Database.DBClusterArn
+  DbSecretArn:
+    Value: !GetAtt Database.MasterUserSecret.SecretArn
+  DbEndpoint:
+    Value: !GetAtt Database.Endpoint.Address
+  InitializerName:
+    Value: !Ref DbInitializer
+  OrderQueueUrl:
+    Value: !Ref Orders
+  WorkerSourceId:
+    Value: !Ref WorkerSource

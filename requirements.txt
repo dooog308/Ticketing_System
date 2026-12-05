@@ -1,0 +1,5 @@
+fastapi
+uvicorn
+boto3
+PyJWT[crypto]
+pydantic>=2,<3

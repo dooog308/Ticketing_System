@@ -1,0 +1,3 @@
+INSERT INTO ticket_events (event_id, remaining)
+VALUES ('11111111-1111-4111-8111-111111111111', 100)
+ON CONFLICT (event_id) DO NOTHING;
